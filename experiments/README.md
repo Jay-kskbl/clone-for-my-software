@@ -14,6 +14,7 @@ experiments/
 │   └── document_map.csv      导入时自动生成（不进 Git）
 ├── queries.tsv               查询集（进 Git）
 ├── qrels/                    相关性标注，可分多个 .tsv 文件（进 Git）
+├── annotation/               查询备注 query_notes.tsv、待判列表 pool-*.csv 及其说明（进 Git，见第 7 节）
 └── runs/                     每次运行的结果（不进 Git）
 ```
 
@@ -147,3 +148,31 @@ experiments/
 - 实验期间不要在系统里上传或删除别的文件：运行前检查统计的是整个系统里未完成的任务和未清理的文档，不只是数据集里的文件。
 - 合成数据或测试数据跑出来的数字只能用来验证框架，不能当实验结果。
 - 正式结果是否提交进 Git，等 T25 冻结数据集之后再定。
+
+## 7. 候选池与标注（T25a）
+
+标注的整体做法见 `docs/T25-评测数据集与标注方案.md` 第 4 节，工具的设计见 `docs/T25a-候选池工具实现计划.md`。下面三个命令在 `backend/` 目录、main 环境下运行，只读写本目录下的文件，**不需要 `.env`，不连数据库**：
+
+```
+python -m app.modules.experiments pool --runs "20261212*" --name pool-01 --theme-images
+python -m app.modules.experiments collect --name pool-01
+python -m app.modules.experiments pool --runs "20261212*" --check --theme-images
+```
+
+1. **生成待判列表**：`pool --name pool-01` 把 `--runs` 指定的每次运行里、每条查询前 20 名（`--depth` 可改）的文件合在一起，去掉 `qrels/` 里已经出现过的对（等级 0 也算判过），写成 `annotation/pool-01.csv`，候选池的来历写在 `annotation/pool-01.meta.json`。列表按 `query_id`、`file_id` 排序，不带名次和配置名（盲判）。
+2. **填等级**：用 WPS 或 Excel 打开 CSV（UTF-8 带 BOM，中文不乱码），在 `grade` 列填 0–3（含义见第 2 节），`note` 列随意记。空着的行算没判。可以调列的顺序、加别的列，程序只读 `query_id`、`file_id`、`grade`。另存时选“CSV UTF-8（逗号分隔）”，存成别的编码会被拒绝。
+3. **收进 qrels**：`collect --name pool-01` 写出 `qrels/pool-01.tsv`。等级不是 0–3 的整数、编号不在数据集里、与已有标注矛盾，都会一次列出，并且一行也不写；空着的行不写入。
+4. **分几晚判**：每晚换一个名字（`pool-02`、`pool-03`……）重新生成，已经收进 qrels 的不会再列出。
+5. **检查判完没有**：`pool --check` 不写文件，报告还有多少对没判（按运行、按查询类型）。退出码 0 表示全部判过，2 表示还有没判的，1 表示没法检查。冻结前要求为 0，T26 跑完正式实验后再查一次。
+
+**`--runs`**：写 `runs/` 下的目录名或通配符，例如 `"20261212*"`；通配符由程序展开（PowerShell 不会替程序展开），用到哪些运行会先列出来。以下情况报错退出：运行目录缺 `config.json` 或 `results.jsonl`；运行不完整（加 `--allow-incomplete` 可放行，会记进说明文件）；运行的 `top_k` 小于深度；运行的查询和现在的 `queries.tsv` 对不上（缺、多或文字改过）；排名里的 `file_id` 不在 `manifest.csv` 里。改过查询或清单之后要重新导入、重新运行。
+
+**`--theme-images`**：给视觉型、混合型查询补上所在主题下的全部图片。主题是原文件所在的第一层目录（`datasets/files/动物/IMG_4031.jpg` 的主题是“动物”；目录不影响 B0，上传时只用文件名）。查询的主题写在 `annotation/query_notes.tsv`：
+
+```
+query_id	ref_files	target	themes	notes
+```
+
+`themes` 多个用“、”分隔，视觉型、混合型必填，写的主题必须是清单里有文件所在的目录；程序只读 `query_id` 和 `themes`，其余三列给人看。补进来的对在列表里和候选池找到的看不出区别。
+
+已存在的 `annotation/<名字>.csv`、`qrels/<名字>.tsv` 都不会被覆盖。

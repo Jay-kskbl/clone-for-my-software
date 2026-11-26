@@ -4,6 +4,9 @@
     python -m app.modules.experiments import
     python -m app.modules.experiments run --config ../experiments/configs/B1.json [--repeat 3]
     python -m app.modules.experiments reocr [--yes]
+    python -m app.modules.experiments pool --runs "20261212*" --name pool-01 [--theme-images]
+    python -m app.modules.experiments pool --runs "20261212*" --check [--theme-images]
+    python -m app.modules.experiments collect --name pool-01
 
 validate  只检查 experiments/ 下的清单、查询集和标注的格式，不连数据库。
 import    以实验专用的管理员账号上传清单里的文件（已导入的按内容哈希跳过），
@@ -14,10 +17,18 @@ run       运行一组实验，结果写到 experiments/runs/<时间>_<名称>/�
 reocr     把数据集文档当前解析版本的 OCR 任务放回队列，用 OCR Worker 现在的配置重新识别
           （例如改了 OCR_PDF_DPI、OCR_MIN_CONFIDENCE 之后）。不加 --yes 只列出要重做的任务。
           之后要启动 OCR Worker 处理完，run 的运行前检查会等它们完成。
+pool      候选池（T25a）：把 --runs 指定的若干次运行里每条查询前 --depth 名（默认 20）的文件
+          合在一起，加 --theme-images 时再加上视觉型、混合型查询所在主题下的全部图片，
+          去掉 qrels/ 里已判过的，
+          写成盲判用的 annotation/<名字>.csv 和说明 annotation/<名字>.meta.json；
+          --check 只报告还有多少对没判，不写文件。
+collect   把填好等级的 annotation/<名字>.csv 转成 qrels/<名字>.tsv；有任何问题就一行也不写。
+          pool、collect 和 validate 一样只读写 experiments/ 下的文件，不需要 .env，不连数据库。
 
 退出码：0 成功；1 出错（配置、数据库、数据集不合法、运行前检查不通过）；
 2 运行完成但不完整（有检索失败或本应执行的通道不可用），这样的结果不能当正式数据。
 reocr：0 已放回队列，或演练成功、没有需要重做的任务；1 出错，或还有未完成的解析、OCR 任务。
+pool --check：0 全部判过；2 还有没判的对；1 没法检查（运行目录、查询备注或数据集有问题）。
 """
 
 import argparse
@@ -68,6 +79,16 @@ from app.modules.experiments.dataset import (
     save_document_map,
 )
 from app.modules.experiments.environment import code_versions, machine_info, opensearch_info
+from app.modules.experiments.pool import (
+    DEFAULT_DEPTH,
+    EXAMPLES_SHOWN,
+    PoolError,
+    PoolResult,
+    check_name,
+    collect,
+    compute_pool,
+    write_pool,
+)
 from app.modules.experiments.runner import (
     RankedDocument,
     SearchFailed,
@@ -102,15 +123,119 @@ def _experiment_user(session: Session, *, create: bool) -> User | None:
 # ---- validate ----
 
 
+def _print_problems(what: str, problems: list[str]) -> None:
+    print(f"{what}有 {len(problems)} 处问题：", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+
+
 def cmd_validate(root: Path) -> int:
     try:
         dataset = load_dataset(root)
     except DatasetError as exc:
-        print(f"数据集有 {len(exc.problems)} 处问题：", file=sys.stderr)
-        for problem in exc.problems:
-            print(f"  - {problem}", file=sys.stderr)
+        _print_problems("数据集", exc.problems)
         return 1
     print(json.dumps(dataset.summary(), ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---- pool / collect（T25a） ----
+
+
+def _print_pool_summary(result: PoolResult) -> None:
+    print(f"用到 {len(result.runs)} 次运行（深度 {result.depth}）：")
+    for run in result.runs:
+        state = "完整" if run.complete else "不完整"
+        print(f"  - {run.directory}（{run.config_name}，{run.started_at}，{state}）")
+    if result.failed_searches:
+        print(
+            f"注意：{result.failed_searches} 次检索失败，没有排名，已跳过（--allow-incomplete）。"
+        )
+    if result.entries_outside_dataset:
+        print(
+            f"注意：排名里有 {result.entries_outside_dataset} 个条目不属于数据集，已跳过；"
+            "正式实验请在只有数据集的库上运行。"
+        )
+    if result.inconsistent_repeats:
+        print(f"注意：{result.inconsistent_repeats} 条查询的各次重复前 {result.depth} 名不一致。")
+
+
+def _by_type(result: PoolResult) -> str:
+    return "、".join(f"{t} {n}" for t, n in result.pending_by_type.items())
+
+
+def cmd_pool(args: argparse.Namespace, root: Path) -> int:
+    try:
+        if args.name is not None:
+            check_name(args.name)
+        dataset, result = compute_pool(
+            root,
+            args.runs,
+            depth=args.depth,
+            theme_images=args.theme_images,
+            allow_incomplete=args.allow_incomplete,
+        )
+    except DatasetError as exc:
+        _print_problems("数据集", exc.problems)
+        return 1
+    except PoolError as exc:
+        _print_problems("候选池", exc.problems)
+        return 1
+    _print_pool_summary(result)
+
+    if args.check:
+        if not result.pending:
+            print(f"全部判过：这些运行前 {result.depth} 名里的每一对都在 qrels/ 里。")
+            return 0
+        print(f"还有 {len(result.pending)} 对没判（按查询类型：{_by_type(result)}）。")
+        for run in result.runs:
+            print(
+                f"  - {run.directory}（{run.config_name}）：{result.pending_by_run[run.directory]}"
+            )
+        if result.theme_images:
+            print(f"  - 按主题补判的图片：{result.pending_theme}")
+        examples = "、".join(f"（{q}，{f}）" for q, f in result.pending[:EXAMPLES_SHOWN])
+        print(f"例如：{examples}")
+        return 2
+
+    if not result.pending:
+        print("候选里的每一对都已判过，不需要生成待判列表。")
+        return 0
+    try:
+        csv_path, meta_path = write_pool(root, args.name, dataset, result)
+    except PoolError as exc:
+        _print_problems("候选池", exc.problems)
+        return 1
+    print(f"待判 {len(result.pending)} 对（按查询类型：{_by_type(result)}），已写到 {csv_path}")
+    if result.theme_images:
+        print(f"其中 {result.pending_theme_only} 对只因按主题补判才出现。")
+    print(f"候选池的说明：{meta_path}")
+    print(
+        f"填好 grade 列（0–3）后运行：python -m app.modules.experiments collect --name {args.name}"
+    )
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace, root: Path) -> int:
+    try:
+        result = collect(root, args.name)
+    except DatasetError as exc:
+        _print_problems("数据集", exc.problems)
+        return 1
+    except PoolError as exc:
+        _print_problems("收集标注", exc.problems)
+        return 1
+    if result.path is None:
+        print(
+            f"没有新判的对：{result.blank} 行 grade 空着，"
+            f"{result.already_judged} 行与已有标注相同。没有写文件。"
+        )
+        return 0
+    print(f"已写入 {result.path}：{result.written} 对。")
+    if result.already_judged:
+        print(f"{result.already_judged} 行与 qrels/ 里已有的标注相同，跳过。")
+    if result.blank:
+        print(f"{result.blank} 行 grade 空着，没有写入；下次运行 pool 会重新列出。")
     return 0
 
 
@@ -677,11 +802,44 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--allow-incomplete", action="store_true", help="运行前检查不通过时也继续")
     reocr = sub.add_parser("reocr", help="把数据集文档的 OCR 任务放回队列，重新识别")
     reocr.add_argument("--yes", action="store_true", help="真正执行；不加时只列出要重做的任务")
+    pool = sub.add_parser("pool", help="生成盲判用的待判列表，或检查还有多少对没判（T25a）")
+    pool.add_argument(
+        "--runs",
+        nargs="+",
+        required=True,
+        metavar="运行",
+        help='experiments/runs/ 下的目录名或通配符，如 "20261212*"；通配符由程序展开',
+    )
+    target = pool.add_mutually_exclusive_group(required=True)
+    target.add_argument("--name", help="待判列表的名字，如 pool-01，写到 annotation/<名字>.csv")
+    target.add_argument("--check", action="store_true", help="只报告还有多少对没判，不写文件")
+    pool.add_argument(
+        "--depth", type=int, default=DEFAULT_DEPTH, help=f"取每条查询前几名，默认 {DEFAULT_DEPTH}"
+    )
+    pool.add_argument(
+        "--theme-images",
+        action="store_true",
+        help="再加上视觉型、混合型查询所在主题下的全部图片（主题写在 annotation/query_notes.tsv）",
+    )
+    pool.add_argument(
+        "--allow-incomplete", action="store_true", help="不完整的运行也拿来用（会记进说明文件）"
+    )
+    collect_parser = sub.add_parser(
+        "collect", help="把填好等级的待判列表转成 qrels/<名字>.tsv（T25a）"
+    )
+    collect_parser.add_argument("--name", required=True, help="待判列表的名字，如 pool-01")
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
 
     if args.command == "validate":
         return cmd_validate(root)
+    # pool、collect 只读写 experiments/ 下的文件：和 validate 一样不读 .env、不连数据库
+    if args.command == "pool":
+        if args.depth < 1:
+            parser.error("--depth 至少为 1")
+        return cmd_pool(args, root)
+    if args.command == "collect":
+        return cmd_collect(args, root)
     if args.command == "run" and args.repeat < 1:
         parser.error("--repeat 至少为 1")
 
